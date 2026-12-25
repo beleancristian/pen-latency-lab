@@ -1,0 +1,161 @@
+package ro.cristian.ink;
+import android.app.Activity;
+import androidx.graphics.surface.SurfaceControlCompat;
+import android.os.*;
+import android.graphics.*;
+import android.view.*;
+import android.hardware.HardwareBuffer;
+import android.util.Log;
+import androidx.graphics.CanvasBufferedRenderer;
+import java.util.concurrent.*;
+import java.util.ArrayList;
+
+public class Main extends Activity {
+ static final int PAPER=0xfffffefa,INK=0xff162e48;
+ void hide(){
+  WindowInsetsController c=getWindow().getInsetsController();
+  if(c!=null){c.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);c.hide(WindowInsets.Type.systemBars());}
+ }
+ public void onWindowFocusChanged(boolean f){super.onWindowFocusChanged(f);if(f)hide();}
+ public void onCreate(Bundle b){
+  super.onCreate(b);getWindow().setDecorFitsSystemWindows(false);
+  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+  pad=new Pad();setContentView(pad);hide();
+ }
+ Pad pad;
+ @Override public boolean dispatchKeyEvent(KeyEvent key){
+  if(key.getKeyCode()==KeyEvent.KEYCODE_VOLUME_UP && pad!=null){
+   if(key.getAction()==KeyEvent.ACTION_DOWN && key.getRepeatCount()==0){
+    pad.test=!pad.test;pad.active=-1;pad.stroke=null;pad.delta.reset();pad.redraw();
+    Log.i("PenLab","test="+pad.test);
+   }
+   return true;
+  }
+  if(key.getKeyCode()==KeyEvent.KEYCODE_VOLUME_DOWN && pad!=null){
+   if(key.getAction()==KeyEvent.ACTION_DOWN && key.getRepeatCount()==0){
+    pad.active=-1;pad.stroke=null;pad.done.clear();pad.hits=0;pad.delta.reset();pad.redraw();
+    Log.i("PenLab","cleared");
+   }
+   return true;
+  }
+  return super.dispatchKeyEvent(key);
+ }
+ class Pad extends SurfaceView implements SurfaceHolder.Callback {
+  final Paint brush=new Paint(Paint.ANTI_ALIAS_FLAG);
+  final ArrayList<Path> done=new ArrayList<>();
+  Path stroke,delta=new Path();int active=-1,points;float x,y;long event;
+  boolean repaint=true,dirty=true;
+  Board board;
+  boolean test=true;
+  int hits=0;
+  final Paint label=new Paint(Paint.ANTI_ALIAS_FLAG);
+  void target(Canvas c){
+   float w=getWidth(),h=getHeight(),x=w/2,y=h/2,u=Math.min(w,h)/100f;
+   c.drawColor(0xffe6e8e8);
+   label.setStyle(Paint.Style.FILL);label.setTextAlign(Paint.Align.CENTER);
+   label.setColor(active<0?Color.WHITE:Color.BLACK);
+   for(int side:new int[]{-1,1}){
+    float cx=x+side*17*u;
+    c.drawRect(cx-7*u,y-7*u,cx+7*u,y+7*u,label);
+   }
+   label.setColor(INK);label.setStyle(Paint.Style.STROKE);label.setStrokeWidth(.34f*u);
+   c.drawCircle(x,y,4.3f*u,label);
+   label.setStyle(Paint.Style.FILL);c.drawCircle(x,y,.5f*u,label);
+   label.setTextSize(2.1f*u);c.drawText("PEN LAB  1.4    /    "+Build.MODEL,x,y-21*u,label);
+   label.setTextSize(3.1f*u);c.drawText("Atinge punctul cu pixul",x,y-14*u,label);
+   label.setTextSize(2.5f*u);c.drawText("Atingeri   "+hits,x,y+16*u,label);
+   label.setTextSize(1.95f*u);c.drawText("Volum +   Test / scris       ·       Volum −   Resetare",x,y+23*u,label);
+  }
+  boolean testTouch(MotionEvent e,int a,int i){
+   if(a==MotionEvent.ACTION_DOWN||a==MotionEvent.ACTION_POINTER_DOWN){
+    if(active!=-1||e.getToolType(i)!=MotionEvent.TOOL_TYPE_STYLUS)return true;
+    active=e.getPointerId(i);hits++;requestUnbufferedDispatch(e);
+   }else if(active!=-1 && (a==MotionEvent.ACTION_CANCEL||
+     ((a==MotionEvent.ACTION_UP||a==MotionEvent.ACTION_POINTER_UP)&&e.getPointerId(i)==active))){
+    active=-1;
+   }else return true;
+   event=e.getEventTime();repaint=dirty=true;if(board!=null)board.draw();
+   Log.i("PenLab","tap="+hits+" down="+(active!=-1)+" age_ms="+(SystemClock.uptimeMillis()-event));
+   return true;
+  }
+  Pad(){
+   super(Main.this);setZOrderOnTop(true);getHolder().setFormat(PixelFormat.OPAQUE);getHolder().addCallback(this);
+   brush.setStrokeWidth(Math.round(2.2f*getResources().getDisplayMetrics().density));brush.setColor(INK);
+   brush.setStyle(Paint.Style.STROKE);brush.setStrokeCap(Paint.Cap.ROUND);brush.setStrokeJoin(Paint.Join.ROUND);
+  }
+  public void surfaceCreated(SurfaceHolder h){}
+  public void surfaceChanged(SurfaceHolder h,int fmt,int w,int height){
+   if(board!=null)board.dispose();
+   board=new Board(w,height);redraw();
+  }
+  public void surfaceDestroyed(SurfaceHolder h){if(board!=null)board.dispose();board=null;active=-1;stroke=null;}
+  void redraw(){repaint=true;dirty=true;event=0;if(board!=null)board.draw();}
+  class Board {
+   final SurfaceControlCompat layer;
+   final RenderNode node=new RenderNode("Ink");
+   final ExecutorService worker=Executors.newSingleThreadExecutor();
+   final CanvasBufferedRenderer renderer;
+   boolean busy,closed;int count;
+   Board(int w,int h){
+    layer=new SurfaceControlCompat.Builder().setName("PenLabOpaque").setParent(Pad.this).build();
+    long flags=HardwareBuffer.USAGE_GPU_COLOR_OUTPUT|HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE|HardwareBuffer.USAGE_COMPOSER_OVERLAY;
+    if(HardwareBuffer.isSupported(w,h,HardwareBuffer.RGBA_8888,1,flags|HardwareBuffer.USAGE_FRONT_BUFFER))flags|=HardwareBuffer.USAGE_FRONT_BUFFER;
+    renderer=new CanvasBufferedRenderer.Builder(w,h).setMaxBuffers(1).setUsageFlags(flags).build();
+    node.setPosition(0,0,w,h);renderer.setContentRoot(node);
+    Log.i("PenLab","opaque "+w+"x"+h+" front="+((flags&HardwareBuffer.USAGE_FRONT_BUFFER)!=0));
+   }
+   synchronized void dispose(){closed=true;try(SurfaceControlCompat.Transaction t=new SurfaceControlCompat.Transaction()){t.reparent(layer,(SurfaceControlCompat)null).commit();}layer.release();if(!busy)finishBoard();}
+   void finishBoard(){renderer.close();worker.shutdown();}
+   void draw(){
+    if(closed||busy||!dirty)return;
+    busy=true;dirty=false;boolean full=repaint;repaint=false;long stamp=event;
+    RecordingCanvas c=node.beginRecording();
+    if(test)target(c);else if(full){c.drawColor(PAPER);for(Path p:done)c.drawPath(p,brush);if(stroke!=null)c.drawPath(stroke,brush);}
+    else c.drawPath(delta,brush);
+    node.endRecording();delta=new Path();if(active!=-1)delta.moveTo(x,y);
+    renderer.obtainRenderRequest().preserveContents(!full).drawAsync(worker,result->{
+     // Submit the acquire fence with the buffer instead of blocking the UI or worker.
+     try {
+      synchronized(Board.this){
+       if(!closed && result.getStatus()==0){
+        try(SurfaceControlCompat.Transaction t=new SurfaceControlCompat.Transaction()){
+         t.setLayer(layer,1).setOpaque(layer,true).setBuffer(layer,result.getHardwareBuffer(),result.getFence()).setVisibility(layer,true).commit();
+        }
+        long ms=SystemClock.uptimeMillis()-stamp;
+        if(full||++count%120==0)Log.i("PenLab","frames="+count+" full="+full+" async_submit_ms="+(stamp==0?-1:ms)+" fence="+(result.getFence()!=null));
+       }else if(!closed)Log.e("PenLab","render error");
+      }
+     } finally {
+      if(result.getFence()!=null)result.getFence().close();
+      getMainExecutor().execute(()->{
+       busy=false;
+       if(closed){finishBoard();return;}
+       draw();
+      });
+     }
+    });
+   }
+  }
+  void point(float a,float b){x=a;y=b;stroke.lineTo(x,y);delta.lineTo(x,y);points++;}
+  public boolean onTouchEvent(MotionEvent e){
+   int a=e.getActionMasked(),i=e.getActionIndex();
+   if(test)return testTouch(e,a,i);
+   if(a==MotionEvent.ACTION_CANCEL){stroke=null;active=-1;redraw();return true;}
+   if(a==MotionEvent.ACTION_DOWN||a==MotionEvent.ACTION_POINTER_DOWN){
+    if(active!=-1||e.getToolType(i)!=MotionEvent.TOOL_TYPE_STYLUS)return true;
+    requestUnbufferedDispatch(e);active=e.getPointerId(i);points=0;x=e.getX(i);y=e.getY(i);
+    stroke=new Path();stroke.moveTo(x,y);delta.moveTo(x,y);point(x+.01f,y);
+   }else if(active==-1)return true;
+   else if(a==MotionEvent.ACTION_MOVE){
+    i=e.findPointerIndex(active);if(i<0)return true;
+    for(int j=0;j<e.getHistorySize();j++)point(e.getHistoricalX(i,j),e.getHistoricalY(i,j));
+    point(e.getX(i),e.getY(i));
+   }else if((a==MotionEvent.ACTION_UP||a==MotionEvent.ACTION_POINTER_UP)&&e.getPointerId(i)==active){
+    active=-1;
+    if((e.getFlags()&MotionEvent.FLAG_CANCELED)!=0){stroke=null;redraw();return true;}
+    point(e.getX(i),e.getY(i));done.add(stroke);stroke=null;Log.i("PenLab","stroke samples="+points);
+   }else return true;
+   event=e.getEventTime();dirty=true;if(board!=null)board.draw();return true;
+  }
+ }
+}

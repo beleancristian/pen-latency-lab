@@ -1,0 +1,124 @@
+package ro.cristian.ink;
+import android.app.*;
+import android.content.*;
+import android.graphics.*;
+import android.os.*;
+import android.view.*;
+import android.widget.*;
+import android.util.Log;
+import java.util.ArrayList;
+import java.util.Collection;
+import androidx.graphics.lowlatency.CanvasFrontBufferedRenderer;
+
+public class Main extends Activity {
+ static final int PAPER=0xfffffefa, INK=0xff162e48, GREEN=0xff006857;
+ final String[] names={"A   Segmente","B   Linie întreagă"};
+ final Button[] tabs=new Button[2];
+ int mode=0;
+ Pad pad;
+ TextView status;
+ int dp(float v){return Math.round(v*getResources().getDisplayMetrics().density);}
+ Button button(String text){
+  Button b=new Button(this);b.setAllCaps(false);b.setText(text);b.setTextSize(15);b.setTextColor(INK);b.setPadding(dp(6),0,dp(6),0);b.setBackgroundColor(0xffe6eeef);return b;
+ }
+ void select(int i){
+  if(pad!=null && pad.active!=-1)return;
+  mode=i;
+  for(int j=0;j<2;j++){tabs[j].setBackgroundColor(i==j?GREEN:0xffe6eeef);tabs[j].setTextColor(i==j?Color.WHITE:INK);}
+  status.setText("PEN LAB 1.1     /     "+names[i]+"     ·     Doar pix     ·     Probă fără salvare");
+  Log.i("PenLab","mode "+i);
+ }
+ public void onCreate(Bundle b){
+  super.onCreate(b);
+  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+  LinearLayout root=new LinearLayout(this);root.setOrientation(LinearLayout.VERTICAL);root.setBackgroundColor(PAPER);
+  root.setOnApplyWindowInsetsListener((v,in)->{Insets s=in.getInsets(WindowInsets.Type.systemBars()|WindowInsets.Type.displayCutout());v.setPadding(s.left,s.top,s.right,s.bottom);return in;});
+  LinearLayout bar=new LinearLayout(this);bar.setPadding(dp(8),dp(8),dp(8),0);
+  root.addView(bar,-1,dp(56));
+  for(int i=0;i<3;i++){
+   final int k=i;Button t=button(i==2?"Șterge":names[i]);
+   if(i<2)tabs[i]=t;
+   t.setOnClickListener(v->{if(k<2)select(k);else if(pad.active==-1){synchronized(pad.done){pad.done.clear();}pad.renderer.renderMultiBufferedLayer(new ArrayList<Part>());}});
+   LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,-1,1);lp.setMargins(dp(2),0,dp(2),0);bar.addView(t,lp);
+  }
+  status=new TextView(this);status.setGravity(Gravity.CENTER);status.setTextSize(13);status.setTextColor(INK);
+  root.addView(status,-1,dp(36));pad=new Pad(this);root.addView(pad,new LinearLayout.LayoutParams(-1,0,1));
+  setContentView(root);select(0);
+ }
+ protected void onDestroy(){pad.renderer.release(true);super.onDestroy();}
+ static class Trace {
+  final long[] input=new long[501], queue=new long[501], ready=new long[501];
+  int events,buffers;
+  int median(long[] h,int count){int m=0;for(int i=0;i<h.length;i++){m+=h[i];if(2*m>=count)return i;}return 500;}
+  int bin(long t){return (int)Math.max(0,Math.min(500,t));}
+ }
+ static class Part {
+  final Path path;final int mode;final long event,submitted;final Trace trace;
+  Part(Path p,int m,long t,Trace tr){path=p;mode=m;event=t;trace=tr;submitted=SystemClock.uptimeMillis();}
+ }
+ class Pad extends SurfaceView implements CanvasFrontBufferedRenderer.Callback<Part>{
+  final CanvasFrontBufferedRenderer<Part> renderer;
+  final ArrayList<Path> done=new ArrayList<>();
+  final Paint brush=new Paint(Paint.ANTI_ALIAS_FLAG);
+  Path stroke;
+  int active=-1,n;
+  float x,y; Path delta; Trace tr; Part latest;
+  long time;
+  volatile boolean first=true;
+  Pad(Context c){
+   super(c);brush.setColor(INK);brush.setStrokeWidth(dp(2.2f));brush.setStyle(Paint.Style.STROKE);brush.setStrokeCap(Paint.Cap.ROUND);brush.setStrokeJoin(Paint.Join.ROUND);
+   renderer=new CanvasFrontBufferedRenderer<Part>(this,this);
+  }
+  public void onDrawFrontBufferedLayer(Canvas c,int w,int h,Part part){
+   latest=part;
+   Trace r=part.trace;
+   r.input[r.bin(part.submitted-part.event)]++;
+   r.queue[r.bin(SystemClock.uptimeMillis()-part.submitted)]++;
+   r.events++;
+   if(part.mode==1)
+   c.drawColor(Color.TRANSPARENT,PorterDuff.Mode.CLEAR);c.drawPath(part.path,brush);
+   if(first){first=false;Log.i("PenLab","front ready");}
+  }
+  public void onDrawMultiBufferedLayer(Canvas c,int w,int h,Collection<? extends Part> items){
+   c.drawColor(PAPER);synchronized(done){for(Path p:done)c.drawPath(p,brush);}
+   Log.i("PenLab","paper "+w+"x"+h);
+  }
+  public void onFrontBufferedLayerRenderComplete(androidx.graphics.surface.SurfaceControlCompat layer,androidx.graphics.surface.SurfaceControlCompat.Transaction transaction){
+   Part p=latest;if(p==null)return;latest=null;Trace r=p.trace;
+   r.ready[r.bin(SystemClock.uptimeMillis()-p.event)]++;
+   if(++r.buffers%60==0)Log.i("PenLab","mode="+p.mode+" events="+r.events+" buffers="+r.buffers+" median_ms input="+r.median(r.input,r.events)+" queue="+r.median(r.queue,r.events)+" event_to_callback="+r.median(r.ready,r.buffers));
+  }
+  void point(float a,float b,long t){
+   x=a;y=b;time=t;n++;stroke.lineTo(x,y);if(mode==0)delta.lineTo(x,y);
+  }
+  void present(){
+   renderer.renderFrontBufferedLayer(new Part(mode==0?delta:new Path(stroke),mode,time,tr));
+   if(mode==0){delta=new Path();delta.moveTo(x,y);}
+  }
+  public boolean onTouchEvent(MotionEvent e){
+   int a=e.getActionMasked(),i=e.getActionIndex();
+   if(a==MotionEvent.ACTION_CANCEL){if(active!=-1)renderer.cancel();active=-1;return true;}
+   if(a==MotionEvent.ACTION_DOWN||a==MotionEvent.ACTION_POINTER_DOWN){
+    if(active!=-1||e.getToolType(i)!=MotionEvent.TOOL_TYPE_STYLUS)return true;
+    requestUnbufferedDispatch(e);active=e.getPointerId(i);time=e.getEventTime();x=e.getX(i);y=e.getY(i);
+    stroke=new Path();stroke.moveTo(x,y);stroke.lineTo(x+.01f,y);tr=new Trace();delta=new Path(stroke);n=1;present();return true;
+   }
+   if(active==-1)return true;
+   if(a==MotionEvent.ACTION_MOVE){
+    i=e.findPointerIndex(active);if(i<0)return true;
+    for(int j=0;j<e.getHistorySize();j++)point(e.getHistoricalX(i,j),e.getHistoricalY(i,j),e.getHistoricalEventTime(j));
+    point(e.getX(i),e.getY(i),e.getEventTime());present();
+   }else if((a==MotionEvent.ACTION_UP||a==MotionEvent.ACTION_POINTER_UP)&&e.getPointerId(i)==active){
+    if((e.getFlags()&MotionEvent.FLAG_CANCELED)!=0)renderer.cancel();
+    else{
+     point(e.getX(i),e.getY(i),e.getEventTime());
+     synchronized(done){done.add(stroke);}
+     present();renderer.commit();
+     Log.i("PenLab","stroke mode="+mode+" samples="+n);
+    }
+    active=-1;
+   }
+   return true;
+  }
+ }
+}
